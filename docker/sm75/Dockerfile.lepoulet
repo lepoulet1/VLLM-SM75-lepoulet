@@ -16,3 +16,4 @@ RUN set -eux; \
     done; \
     python3 -m compileall -q "$site/vllm"
 ENV MUSE_PREPARATION_AVANCE=1
+ENV MUSE_ATTN_SEGMENTS=32

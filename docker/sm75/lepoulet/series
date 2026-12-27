@@ -2,3 +2,4 @@
 # One patch per line. Comment a line out to leave that change out of the build.
 01-swa-next-turn.patch
 02-preparation-avancee.patch
+03-attn-dflash-segments.patch
