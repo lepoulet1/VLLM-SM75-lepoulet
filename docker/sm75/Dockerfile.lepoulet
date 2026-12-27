@@ -21,3 +21,4 @@ RUN mkdir -p /opt/muse && cp /opt/lepoulet/echange/muse_echange.cu /opt/lepoulet
     cd /opt/muse && /usr/local/cuda/bin/nvcc -O3 -std=c++17 -arch=sm_75 --shared -Xcompiler -fPIC muse_echange.cu -o libmuseechange.so
 ENV MUSE_ECHANGE=1
 ENV MUSE_FUSION=1
+ENV MUSE_REGLAGES=1
