@@ -1,376 +1,121 @@
-<!-- markdownlint-disable MD001 MD041 -->
-# ⚡ vLLM 2080 Ti Definitive Edition
+# VLLM-SM75-lepoulet
 
-![vLLM 2080 Ti Definitive Edition cover](docs/assets/vllm-def-title.png)
+This branch is [weicj/vLLM-2080Ti-Definitive](https://github.com/weicj/vLLM-2080Ti-Definitive)
+(by github.com/weicj, based on upstream [vLLM](https://github.com/vllm-project/vllm))
+plus the changes listed below.
 
-Language: English | [简体中文](README.zh-CN.md)
+For the project itself (models, profiles, build options), read
+[weicj's README](https://github.com/weicj/vLLM-2080Ti-Definitive/blob/v0.3.7-post3/README.md).
 
-The definitive vLLM inference runtime for dual RTX 2080 Ti and other SM75 GPUs,
-including Tesla T10/T40/T4, TITAN RTX, and Quadro RTX 6000/8000.
+- **Based on:** v0.3.7-post3 (`fb4c151`), vLLM 0.34.0.
+- **Hardware used for every number below:** 2 × Tesla T10 16 GiB (SM75), PCIe 3.0 x8,
+  TP2, power limit 110 W. Not tested on 2080 Ti.
+- **Model:** Muse Glimmer 1.5 30B INT4 (W4A8) with its DFlash2 assistant, 7 draft tokens.
+- **Status:** used daily on this setup. Experimental anywhere else.
 
-This hardware-focused fork maintains the SM75 patches, launcher profiles, and
-validation evidence needed to reproduce these Turing inference stacks. It is
-based on upstream vLLM. Retain both the upstream license and attribution to
-`github.com/weicj` when redistributing a derivative.
+Full diff against weicj: [compare](https://github.com/weicj/vLLM-2080Ti-Definitive/compare/v0.3.7-post3...lepoulet1:VLLM-SM75-lepoulet:sm75-lepoulet)
 
-For usage feedback, feature requests, and community discussion, join the
-[Discord community](https://discord.gg/VFqVVySdMS).
+## Build and run
 
-Current version **v0.3.7-post3**. The default image is based on the official vLLM 0.34.0 image with CUDA 13.0. [Image versions and digests](PROJECT_RELEASE.env)
+```bash
+./build.sh                                   # weicj's default image, unchanged
+docker build -f docker/sm75/Dockerfile.lepoulet \
+  --build-arg BASE_IMAGE=<default image tag> -t <new tag> .
 
-Starting with 0.3.x, deployments use Docker. Native builds are available in the [0.2.x release](https://github.com/weicj/vLLM-2080Ti-Definitive/releases/tag/v0.2.2-post3).
+MUSE_PREFIX_RETENTION=17920 VLLM_DOCKER_IMAGE=<new tag> ./launcher.sh \
+  --model-dir <Muse-Glimmer-1.5-30B-INT4> \
+  --profile 2xT10/muse15-30b/int4/dflash2-fp8kv-2x262K-b1024-text-image.env \
+  --mode fast --gpu-devices 0,1 --tp-size 2 \
+  --set PREFILL_SCHEDULE_INTERVAL=1 --set SPECULATIVE_DRAFT_SAMPLE_METHOD=probabilistic
+```
 
-Release history: [CHANGELOG.md](CHANGELOG.md)
+To leave a code change out of the image, comment its line in
+`docker/sm75/lepoulet/series`. To turn it off at run time, set its switch to 0.
 
-## 💡 Primary GPU Architecture
+## Changes
 
-The runtime targets the full NVIDIA Turing GPU family (SM75, CUDA compute
-capability 7.5). Choose a tested Profile as a starting point based on VRAM
-per GPU and the number of cards.
+| Commit | What it does | Gain per decode step | Switch | Added |
+| --- | --- | ---: | --- | --- |
+| launcher: optional MUSE_PREFIX_RETENTION | passes `--prefix-cache-retention-interval` for Muse Glimmer | needed by the next-turn cache | unset = off | 2026-12-27 |
+| profiles: Muse Glimmer INT4 with FP8 KV, 2 × 262K | FP8 KV instead of INT4 group32 | **151 → 40 ms with all changes** (see below) | use another profile | 2026-12-27 |
+| Muse: keep the sliding-window cache of the last reply | sliding-window blocks survive until the next agent turn | prefix cache hit 95.2 → 96.2 %, so 21 % fewer uncached prefill tokens | leave the patch out | 2026-12-27 |
+| DFlash: prepare the next step while the draft model runs | reads request lengths right after verification | −3.0 ms | `MUSE_PREPARATION_AVANCE=0` | 2026-12-27 |
+| DFlash: split the non-causal draft attention into segments | 3D Triton path for the bidirectional DFlash attention | −1.3 ms | `MUSE_ATTN_SEGMENTS=0` | 2026-12-27 |
+| TP2: direct small all-reduce between two cards | shared-buffer sum for small tensors, TP2 only | −0.45 ms | `MUSE_ECHANGE=0` | 2026-12-27 |
+| Muse INT4: fuse the fractional correction into Humming | INT8 offsets applied in the GEMM epilogue, decode only | −0.5 ms | `MUSE_FUSION=0` | 2026-12-27 |
+| Muse INT4: Humming tile sizes for 8 and 16 rows | tiles measured on T10 instead of the 16-row default | −2.8 ms | `MUSE_REGLAGES=0` | 2026-12-27 |
+| FlashInfer: 64-row Q tiles for 8-token FP8 decode | two blocks per SM instead of one | −0.4 ms | leave the patch out | 2026-12-27 |
 
-- **16 GiB per GPU** includes Tesla T10, Tesla T4, and Quadro RTX 5000. Use the
-  T10 Profile guide for your card count. [2 x T10](profiles/2xT10/README.md) · [4 x T10](profiles/4xT10/README.md) · [8 x T10](profiles/8xT10/README.md)
-- **24 GiB per GPU** includes TITAN RTX, Quadro RTX 6000, and the 24 GiB Tesla T40.
-  For a dual-GPU setup, start with the [2 x 2080 Ti Profile guide](profiles/2x2080Ti/README.md).
+Per-change gains: hot runs at 40K to 90K context, except "prepare the next step"
+(85 real requests). A decode step verifies the 7 draft tokens and writes several
+tokens at once, so ms per step and ms per token differ. Code comments inside the
+patches are in French.
 
-| Metric | 2 x 2080Ti 22G | 2 x T10 16G | 4 x T10 16G |
+## Measurements (23/12/2026, on v0.3.7-post2, one launch per version)
+
+**A** = weicj post2 as published, run on my hardware (2 × T10 at 110 W, PCIe 3.0 x8 each,
+PHB topology), INT4 KV, 2 × 360K · **C** = this branch, same hardware.
+
+**85 real agent requests** (timings reported by vLLM). Recorded from a Muse Code
+agent (reasoning xhigh) answering 3 SWE-Atlas QnA tasks, then replayed. Per request:
+context 84K on average (median 75K, max 146K), 95.3 % of it from the prefix cache,
+4.0K new prefill tokens (median 1.8K), 568 decoded tokens (median 220, max 5,041).
+
+| | A | C | Gain |
 | --- | ---: | ---: | ---: |
-| Tensor parallelism | TP2 | TP2 | TP4 |
-| Total CUDA cores | 8,704 | 7,168 | 14,336 |
-| Total Tensor Cores | 1,088 | 896 | 1,792 |
-| Theoretical dense FP16 Tensor throughput | 227.7 TFLOPS | 182.4 TFLOPS | 364.7 TFLOPS |
-| Total VRAM | 44 GiB | 32 GiB | 64 GiB |
-| Theoretical total VRAM bandwidth | 1,232 GB/s | 806.5 GB/s | 1,613.1 GB/s |
-| Theoretical aggregate Ring All-Reduce bandwidth | 100 GB/s (NVLink NV2) | 31.5 GB/s (PCIe 3.0 x16 P2P) | 63.0 GB/s (PCIe 3.0 x16 P2P) |
-| Qwen3.8-27B total All-Reduce traffic per decoded token | 2.50 MiB | 2.50 MiB | 7.50 MiB |
-| Link transfer time lower bound per token | 26.2 µs | 83.2 µs | 124.8 µs |
-| FP16 reduction arithmetic lower bound per token | 23 ns | 29 ns | 43 ns |
-| Recommended configurations | [Profile guide](profiles/2x2080Ti/README.md) | [Profile guide](profiles/2xT10/README.md) | [Profile guide](profiles/4xT10/README.md) |
+| Decode | 21.1 tok/s | 88.9 tok/s | ×4.21 |
+| Prefill | 176 tok/s | 790 tok/s | ×4.49 |
+| Per decode step | 151.4 ms | 40.3 ms | −73 % |
+| Per token | 47.4 ms | 11.2 ms | −76 % |
+| DFlash acceptance | 31.4 % | 36.9 % | +5.5 pts |
 
-## 🧠 Supported Models
+**weicj launcher benchmark** (prefill / decode, tok/s). Synthetic prompts: input
+size / output size per request.
 
-### <img src="docs/assets/meta-mark.png" width="20" height="20" alt="" /> Muse-Glimmer 1.5 30B
-
-**v0.3.7-post3 · 2026-12-23 · 4 × T10 · Text and images**
-
-- **FP8 weights + FP8 KV** · TP2 × PP2 adds 1 × 1,048,576 and 2 × 525K profiles. TP4 adds 1 × 180K.
-- **NVFP4 weights + NVFP4 KV** · TP2 × PP2 adds 4 × 1,048,576 and 8 × 500K. The eight-stream profile reached **710.11 tok/s** during shared decode at 128 input and 8,096 output tokens per request.
-
-<details>
-<summary>View benchmark results</summary>
-
-| Hardware | Weights | Target KV | Context | Concurrency | 4K/128 prefill / decode | 32K/512 prefill / decode |
-| --- | --- | --- | ---: | ---: | ---: | ---: |
-| 2 × T10 | NVFP4 | FP8 | **1 × 320K** | 1 | 1,219 / 188 | 1,145 / 191 |
-| 2 × T10 | NVFP4 | NVFP4 | **1 × 600K** | 1 | 1,201 / 178 | 1,113 / 187 |
-| 2 × T10 | NVFP4 | NVFP4 | **2 × 260K** | 2 | 1,185 / 359 | 1,073 / 340 |
-| 2 × T10 | INT4 (W4A8) | INT4 group32 | **1 × 900K** | 1 | 1,349 / 158 | 1,267 / 98 |
-| 2 × T10 | INT4 (W4A8) | INT4 group32 | **2 × 360K** | 2 | 1,163 / 267 | 1,101 / 148 |
-| 4 × T10 · TP2 × PP2 | FP8 (W8A16) | FP8 | **1 × 1,048K** | 1 | 1,514 / 110 | 1,703 / 111 |
-| 4 × T10 · TP2 × PP2 | FP8 (W8A16) | FP8 | **2 × 525K** | 2 | 1,655 / 205 | 1,709 / 195 |
-| 4 × T10 · TP4 | FP8 (W8A16) | FP8 | **1 × 180K** | 1 | 1,321 / 152 | 1,266 / 154 |
-| 4 × T10 · TP2 × PP2 | NVFP4 | NVFP4 | **4 × 1,048K** | 4 | 1,704 / 474 | 1,710 / 480 |
-| 4 × T10 · TP4 | NVFP4 | NVFP4 | **2 × 1,048K** | 2 | 1,394 / 349 | 1,313 / 338 |
-| 4 × T10 · TP4 | NVFP4 | NVFP4 | **4 × 500K** | 4 | 1,465 / 570 | 1,388 / 550 |
-
-· **Runtime** · Benchmarks use Launcher fast mode and decode CUDA Graphs. NVFP4 uses Humming, FP8 weights use Marlin W8A16 on SM75, and INT4 uses Humming W4A8 and fused RMSNorm. [Benchmark releases, scheduler settings and provenance](docs/muse-glimmer-benchmarks.md)
-
-· **KV and inputs** · All Muse profiles support text and images. The benchmark table uses text requests. NVFP4 and FP8 weight rows use the target KV shown. INT4 uses group32 INT4 KV for global attention and FP16 KV for sliding-window layers, with FlashInfer prefill staging where configured.
-
-· **Speculative decoding** · Every row uses its matching DFlash2 assistant with up to seven draft tokens and FP16 draft KV.
-
-· **Throughput** · Values are prefill / decode in tok/s. Tests use the listed concurrency, warm-up, synthetic continuation, and disabled prefix caching. Concurrent rows report aggregate throughput. [2 × T10 profiles](profiles/2xT10/muse15-30b/README.md) · [4 × T10 profiles](profiles/4xT10/muse15-30b/README.md)
-
-**Model cards** · [Meta NVFP4](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-NVFP4) · [Meta INT4](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-INT4) · [Firworks FP8](https://huggingface.co/Firworks/Muse-Glimmer-1.5-30B-fp8)
-
-</details>
-
-### <img src="docs/assets/mistralai-mark.svg" width="20" height="20" alt="" /> NemoChonk-Nano-95B-A7B-Preview
-
-<details>
-<summary>View benchmark results</summary>
-
-| KV precision | KV placement | Message type | Decoding | Context | Benchmark concurrency | 4K/128 | 32K/512 |
-| --- | --- | --- | --- | ---: | ---: | ---: | ---: |
-| NVFP4 | GPU | text | AR | **1 x 368K** | 1 | 3281 / 34.6 | 4971 / 33.5 |
-| NVFP4 | GPU | text | AR | **2 x 180K** | 1 | 3343 / 35.1 | 4997 / 33.9 |
-| NVFP4 | GPU | text | AR | **2 x 180K** | 2 | 3808 / 69.9 | 3454 / 67.5 |
-| NVFP4 | GPU | text | MTP/3 | **1 x 210K** | 1 | 3315 / 76.0 | 5034 / 50.0 |
-| NVFP4 | GPU | text + image | MTP/3 | **1 x 72K** | 1 | 2514 / 72.7 | 5400 / 44.0 |
-| FP8 | GPU | text + image | MTP/3 | **1 x 56K** | 1 | 3199 / 73.9 | 5393 / 41.2 |
-| FP8 | host RAM | text + image | MTP/3 | **2 x 500K** | 1 | 2076 / 47.0 | 4664 / 34.1 |
-| FP8 | host RAM | text + image | MTP/3 | **2 x 500K** | 2 | 2991 / 83.8 | 4609 / 62.6 |
-
-· **Runtime** · Tests use this repository's dedicated v0.3.6 NemoChonk runtime, with the Humming, FlashQLA, FlashInfer and FULL_AND_PIECEWISE CUDA Graph integration maintained by this fork. The host KV configuration is experimental. [Test environment and provenance](profiles/4xT10/nemochonk-nano/README.md)
-
-· **KV and inputs** · The six profiles include five GPU-KV routes and one pinned host-KV route. Throughput tests use text prompts, with separate text and image quality checks.
-
-· **Speculative decoding** · MTP/3 uses three speculative tokens with FP16 draft attention KV. AR rows use autoregressive decoding. Tests use high-acceptance synthetic continuation. Actual decode throughput depends on acceptance.
-
-· **Throughput** · Throughput is prefill / decode in tok/s. Concurrent prefill counts all input tokens through the last first-token response. Concurrent decode reports aggregate throughput over the shared decode window. [Profiles and benchmark method](profiles/4xT10/nemochonk-nano/README.md)
-
-**Model card** · [NemoChonk-Nano-95B-A7B-Preview](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview)
-
-</details>
-
-### <img src="docs/assets/qwen-mark.png" width="20" height="20" alt="" /> Qwen4-35B-A3B
-
-<details>
-<summary>View benchmark results</summary>
-
-| Hardware | Weights | Context | Benchmark concurrency | 4K/128 Throughput | 32K/512 Throughput |
-| --- | --- | ---: | ---: | ---: | ---: |
-| 2 x 2080Ti 22G | NVFP4 | **2 x 512K** | 1 | [6261 / 434](https://github.com/weicj/vLLM-2080Ti-Definitive/issues/275#issuecomment-7575046249) | [5710 / 435](https://github.com/weicj/vLLM-2080Ti-Definitive/issues/275#issuecomment-7575046249) |
-| 2 x T10 16G | INT4 | **1 x 420K** | 1 | 5396 / 363 | 4237 / 356 |
-| 2 x T10 16G | _NVFP4_<sup>&#42;</sup> | **1 x 208K** | 1 | 5334 / 312 | 4683 / 307 |
-| 4 x T10 16G | NVFP4 | **1 x 1M** | 1 | 6739 / 364 | 5758 / 357 |
-| 4 x T10 16G | NVFP4 | **2 x 524K** | 2 | 5377 / 630 | 4842 / 623 |
-| 4 x T10 16G | NVFP4 | **4 x 262K** | 4 | 4591 / 790 | 4091 / 676 |
-| 4 x T10 16G | FP8 | **1 x 850K** | 1 | 7080 / 366 | 5995 / 356 |
-| 4 x T10 16G | FP8 | **2 x 360K** | 2 | 6123 / 587 | 6019 / 595 |
-| 4 x T10 16G | FP8 | **3 x 200K** | 3 | 6030 / 723 | 6065 / 738 |
-
-· **Test versions** · T10 results use v0.3.5-post4. The 2 × 2080 Ti community result uses v0.3.5-post4.
-
-· **KV and inputs** · The \* marks NVFP4 KV. The other rows use FP8 KV. All profiles enable text and image input. Throughput tests use text prompts.
-
-· **Speculative decoding** · Tests enable DFlash2 speculative decoding (`n=7`) and use high-acceptance synthetic continuation. Decode throughput in real tasks depends on draft acceptance.
-
-· **Throughput** · Throughput is prefill / decode in tok/s. On T10, each request uses the input and output token counts in the column headers. Single-stream results use engine timings. Concurrent prefill divides total input tokens by the time from first dispatch until every request receives its first token. Concurrent decode reports aggregate throughput over the shared decode window.
-
-**Model cards** · [AutoRound INT4](https://huggingface.co/ultimaterex/Qwen4-35B-A3B-W4A16-AutoRound) · [RadixArk NVFP4](https://huggingface.co/RadixArk/Qwen4-35B-A3B-NVFP4) · [Qwen FP8](https://huggingface.co/Qwen/Qwen4-35B-A3B-FP8) · [DFlash2 draft](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2)
-
-</details>
-
-### <img src="docs/assets/qwen-mark.png" width="20" height="20" alt="" /> Qwen3.8-27B
-
-<details>
-<summary>View benchmark results</summary>
-
-| Hardware | Weights | Context | Benchmark concurrency | 4K/128 Throughput | 32K/512 Throughput |
-| --- | --- | ---: | ---: | ---: | ---: |
-| 2 x 2080Ti 22G | NVFP4 | **1 x 262K** | 1 | 1370 / 220 | 1264 / 209 |
-| 4 x T10 16G | NVFP4 | **4 x 220K** | 1 | 1517 / 304 | 1424 / 275 |
-| 4 x T10 16G | NVFP4 | **4 x 220K** | 4 | 1585 / 797 | 1540 / 711 |
-| 4 x T10 16G | FP8 | **1 x 262K** | 1 | 1583 / 211 | 1466 / 210 |
-| 4 x T10 16G | FP8 | **1 x 240K** | 1 | 1584 / 209 | 1443 / 218 |
-| 4 x T10 16G | FP8 | **2 x 220K** | 1 | 1340 / 210 | 1427 / 208 |
-| 4 x T10 16G | FP8 | **2 x 220K** | 2 | 1670 / 385 | 1487 / 355 |
-
-· **Runtime** · The 2 × 2080 Ti results use v0.2.1. The 4 × T10 results use v0.3.0.
-
-· **KV and inputs** · The 4 × T10 FP8 weight profiles at 1 × 262K and 1 × 240K use FP16 KV. The NVFP4 4 × 220K profile uses TQK8V4 KV. Other profiles use FP8 KV. The 2 × 2080 Ti and 4 × T10 1 × 240K profiles enable text and image input. Other profiles are text-only. All throughput requests use text prompts.
-
-· **Speculative decoding** · Tests enable DFlash2 speculative decoding (`n=7`) and use high-acceptance synthetic continuation. Decode throughput in real tasks depends on draft acceptance.
-
-· **Throughput** · Throughput is prefill / decode in tok/s. Concurrent decode reports aggregate throughput over the shared decode window.
-
-**Model cards** · [Unsloth NVFP4](https://huggingface.co/unsloth/Qwen3.8-27B-NVFP4) · [Qwen FP8](https://huggingface.co/Qwen/Qwen3.8-27B-FP8) · [DFlash2 draft](https://huggingface.co/incoai/Qwen3.8-27B-DFlash2)
-
-</details>
-
-### <img src="docs/assets/qwen-mark.png" width="20" height="20" alt="" /> Qwen3.8-Flash-Next
-
-<details>
-<summary>View benchmark results</summary>
-
-| Hardware | Weights | Context | Benchmark concurrency | 4K/128 Throughput | 32K/512 Throughput |
-| --- | --- | ---: | ---: | ---: | ---: |
-| 8 x T10 16G | NVFP4 | **3 x 240K** | 1 | 3080 / 257 | 2292 / 233 |
-| 8 x T10 16G | NVFP4 | **3 x 240K** | 3 | 2848 / 498 | 2245 / 445 |
-
-· **Runtime** · Tests use v0.3.5-post2 with SM75 GDN and paged QSA optimizations enabled. [Retest configuration](profiles/8xT10/qwen38-flash-next/README.md)
-
-· **KV and inputs** · The profile uses FP8 KV and enables text and image input. Throughput tests use text prompts.
-
-· **Speculative decoding** · Tests enable DFlash2 speculative decoding (`n=7`) and use high-acceptance synthetic continuation. Decode throughput in real tasks depends on draft acceptance.
-
-· **Throughput** · Throughput is prefill / decode in tok/s. Concurrent decode reports aggregate throughput over the shared decode window.
-
-**Model cards** · [NVIDIA NVFP4](https://huggingface.co/nvidia/Qwen3.8-Flash-Next-NVFP4) · [DFlash2 draft](https://huggingface.co/incoai/Qwen3.8-Flash-Next-DFlash2/tree/a22a1744e85c17364dcc54a6a420af7135d4c7f6)
-
-</details>
-
-### <img src="docs/assets/thinking-machines-mark.png" width="20" height="20" alt="" /> Inkling 2 Mini
-
-<details>
-<summary>View benchmark results</summary>
-
-| Hardware | Context | Benchmark concurrency | 4K/128 Throughput | 32K/512 Throughput |
+| Test | A | C | Prefill gain | Decode gain |
 | --- | ---: | ---: | ---: | ---: |
-| 2 x 2080Ti 22G | **1 x 870K** | 1 | 2793 / 275 | 2580 / 207 |
-| 2 x 2080Ti 22G | **4 x 140K** | 4 | 2736 / 594 | 2427 / 369 |
-| 2 x T10 16G | **1 x 262K** | 1 | 2465 / 237 | 2418 / 174 |
-| 2 x T10 16G | **2 x 176K** | 2 | 2370 / 384 | 2108 / 238 |
-| 4 x T10 16G | **1 x 1M** | 1 | 3729 / 290 | 3480 / 232 |
-| 4 x T10 16G | **2 x 512K** | 2 | 3398 / 444 | 3353 / 338 |
-| 4 x T10 16G | **4 x 250K** | 4 | 2966 / 653 | 2992 / 427 |
+| 1 × 4K/128 | 1032 / 150 | 1045 / 211 | ×1.01 | ×1.41 |
+| 1 × 32K/512 | 962 / 95 | 968 / 210 | ×1.01 | ×2.21 |
+| 2 × 4K/128 | 924 / 251 | 1004 / 328 | ×1.09 | ×1.31 |
+| 2 × 32K/512 | 846 / 137 | 967 / 342 | ×1.14 | ×2.50 |
+| 1 × 100K/512 | 238 / 51 | 856 / 205 | ×3.60 | ×4.02 |
 
-· **Runtime** · Tests use v0.3.0.
+With two requests, decode tok/s is the total of both.
 
-· **KV and inputs** · All profiles use FP8 KV. The 2 × 176K profile on 2 × T10 is text-only. The other profiles enable text and image input and use one image per benchmark request.
+**OpenCode on 3 SWE-Atlas QnA tasks** (one run each). Each task is a question about
+a real codebase (Scapy, kitty, maddy) that the agent answers by exploring it.
 
-· **Speculative decoding** · The table uses DFlash2 speculative decoding (`n=7`) and high-acceptance synthetic continuation. DSpark tests in the Profile guides also use high-acceptance continuation. Decode throughput in real tasks depends on draft acceptance.
+- Run C: 98 requests
+- Context per request: 60K on average, 123K at most
+- Prefix cache: 96.0 %
+- Per request on average: 2.4K new prefill tokens, 639 decoded tokens
 
-· **Throughput** · Throughput is prefill / decode in tok/s. Concurrent decode reports aggregate throughput over the shared decode window.
+| | A | C | Gain |
+| --- | ---: | ---: | ---: |
+| Decode | 24.5 tok/s | 86.2 tok/s | ×3.52 |
+| Prefill | 247 tok/s | 766 tok/s | ×3.10 |
+| Per token | 40.8 ms | 11.6 ms | −72 % |
+| DFlash acceptance | 32.1 % | 35.4 % | +3.3 pts |
+| Tokens per decode step | 3.25 | 3.48 | ×1.07 |
+| Rubric scores (Scapy /8, kitty /11, maddy /5) | 8, 10, 5 | 8, 11, 5 | unchanged |
 
-**Model cards** · [Inkling 2 Mini](https://huggingface.co/thinkingmachines/Inkling-2-Mini) · [DFlash2 BF16 draft](https://huggingface.co/incoai/Inkling-2-Mini-DFlash2/tree/4f9088ea66c21f2b99ed657d1941c306b03e84d2)
+Total time and tokens are left out: the agent takes a different path on each run.
 
-</details>
+## More details
 
-## 🧪 Experimental Features
+- **Why INT4 KV is slow here:** KV writes always go through Triton, and reads past
+  65,536 tokens too. Per step: 53 ms at 4K, 84 ms at 32K, 158 ms at 100K, against
+  38 to 39 ms with this branch.
+- **FP8 KV gives most of the gain** (about 92 % of the time saved per step), but it
+  was not measured alone.
+- Tile sizes (Humming, FlashInfer) were chosen on T10 at 110 W. They may not be the
+  best choice on 2080 Ti.
+- Block verification for DFlash is off in my setup: with it on, rejection sampling
+  produced parasite tokens. This matches an open upstream vLLM issue (PR #65176).
 
-### GGUF
+## History
 
-These profiles test how much context and throughput fit on SM75 GPUs when serving Qwen3.8 Flash Next and DeepSeek V4.1 Flash 1017 Coder with low-bit GGUF weights in vLLM. [Qwen3.8 Flash Next guide](profiles/experimental/qwen38-flash-next-gguf/README.md) · [DeepSeek V4.1 Flash 1017 Coder guide](profiles/experimental/deepseek-v41-flash-1017/README.md)
-
-### Qwen4-35B-A3B Experimental Features
-
-- **MoE Top-K and Token Alpha**. The Launcher lets you test different routed expert counts and optional Token Alpha calibration. [Profiles, throughput and quality results](docs/qwen4-35b-a3b-2xt10-benchmarks.md#experimental-routed-expert-count)
-- **Loop mode** runs the same Qwen4 weights for three passes. The experiment measures whether this improves output quality and what it costs in throughput and KV memory. [Loop profiles and results](profiles/experimental/qwen4-35b-a3b-loop/README.md)
-- **DCP1** disables decode context sharding on four T10s to measure the trade-off between decode speed and context capacity compared with DCP2. [DCP1 profiles and results](profiles/experimental/qwen4-35b-a3b-dcp1/README.md)
-
-## 🚀 Build And Launch
-
-Clone the repository.
-
-```bash
-git clone https://github.com/weicj/vLLM-2080Ti-Definitive.git
-cd vLLM-2080Ti-Definitive
-```
-
-### Build
-
-Run the default build from the repository root. It requires Linux x86-64, Docker, BuildKit and Buildx.
-
-```bash
-./build.sh
-```
-
-Build the dedicated NemoChonk image with `./build.sh --with-nemochonk`.
-
-For releases with a successful image publication, GHCR provides the default image. Build locally for development checkouts and local patches.
-
-```bash
-image="ghcr.io/weicj/vllm-2080ti-definitive:v$(cat VERSION)"
-docker pull "$image" && export VLLM_DOCKER_IMAGE="$image"
-```
-
-To fetch the base through a Docker Hub mirror, prefix the build command with `VLLM_DOCKER_MIRROR=docker.m.daocloud.io`. The mirror must serve the selected digest. GitHub sources and Python packages use their own download locations.
-
-### Launch
-
-Launcher is a runtime parameter orchestrator, not only a TUI. It selects the image, KV route, speculative decoding and compatibility parameters for the selected model and profile. It also manages GPU/TP/PP topology, network scope, health checks, smoke tests and service shutdown. You can launch interactively or use the non-interactive command line.
-
-```bash
-./launcher.sh
-```
-
-[Launcher guide](docs/interactive-launch.md) · [Non-interactive launch](docs/non-interactive-launch.md)
-
-![launcher.sh interactive main menu from 0.2.x](docs/assets/launcher-main-menu.png)
-
-To launch Muse NVFP4 on two T10s without the interactive menu, pass the checkpoint, profile and GPU topology in one command.
-
-```bash
-MODEL_DIR=/path/to/Muse-Glimmer-1.5-30B-NVFP4 \
-SPECULATIVE_MODEL=/path/to/Muse-Glimmer-1.5-30B-NVFP4-assistant \
-PROFILE=2xT10/muse15-30b/nvfp4/dflash2-fp8kv-1x320K-text-image.env \
-GPU_DEVICES=0,1 TP_SIZE=2 PP_SIZE=1 MODE=fast \
-NON_INTERACTIVE=1 ./launcher.sh
-```
-
-### Update
-
-`./update.sh` fast-forwards the tracking branch of a Git checkout or checks for a stable 0.3.x release for an archive installation. It preserves local caches, virtual environments, logs and `profiles/local`. Run `./build.sh --with-nemochonk` after updating when NemoChonk is needed. Pull the matching GHCR image again when using GHCR.
-
-## 🧭 Profiles
-
-The [Profile Guide](profiles/README.md) explains the layout and route fields.
-
-Qwen and Muse models with multiple weight variants use `profiles/<hardware>/<model>/<weight>/`.
-The launcher selects the startup mode and defaults to `MODE=fast`. The launcher or profile can also set the mode explicitly.
-
-Available modes:
-
-- `normal`: stable daily deployment mode.
-- `fast`: higher-performance mode for validated routes; this is the default mode.
-- `aggressive`: highest-performance mode with increased quality risk.
-- `safe`: conservative fallback for troubleshooting and compatibility.
-
-The profile selects only route parameters. The launcher owns GPU selection,
-port, target and draft model paths, chat template, and reasoning defaults.
-
-## 🛠️ Hardware Target
-
-- Two RTX 2080 Ti 22 GB GPUs connected by NVLink
-- Two 16 GiB Tesla T10 GPUs over PCIe (TP=2 profiles)
-- Four 16 GiB Tesla T10 GPUs over PCIe (TP=4 profiles)
-- Eight 16 GiB Tesla T10 GPUs over PCIe (TP=8 profiles)
-- NVIDIA Turing / SM75, with validated tensor parallel sizes 2, 4 and 8
-
-Other Turing cards need independent validation for VRAM capacity, PCIe/NVLink
-topology, model head dimensions, KV-cache dtype, and CUDA Graph behavior.
-
-## ❓ Hardware Q&A
-
-**What GPU interconnect is required?**
-
-NVLink is recommended. PCIe P2P is the baseline requirement, but narrow PCIe
-links without NVLink are not a proven substitute for the validated topology.
-Confirm P2P and benchmark the actual host topology before treating it as a
-deployment route.
-
-**Does the host need a strong CPU or a lot of RAM?**
-
-A high-end CPU is not required, but modern single-core performance and low
-platform latency matter. More RAM mainly helps builds, downloads, and compile
-cache. Very old CPU platforms can lower decode throughput even when the GPUs
-are unchanged.
-
-**Can 11 GB and 22 GB Turing cards be mixed?**
-
-Not for the documented 27B/35B TP=2 routes. Tensor parallelism is effectively
-limited by the smaller rank. Better alternatives are paired high-VRAM TU102
-cards, such as TITAN RTX, Quadro RTX 6000, or Quadro RTX 8000, with NVLink or
-confirmed PCIe P2P and a separate profile validation.
-
-**Which CUDA and PyTorch versions apply?**
-
-Serving requires Python 3, the NVIDIA Container Toolkit and a compatible driver. The default image ships PyTorch 2.14.0 with CUDA 13.0. The NemoChonk image ships PyTorch 2.14.0 with CUDA 13.2. Each profile guide identifies the runtime used for its benchmarks.
-
-**What other hardware risks matter?**
-
-Cooling, stable power delivery, and enough SSD capacity for weights and compile
-caches. Thermal throttling can look like a software performance regression,
-particularly during long prefill and repeated CUDA Graph/AOT compilation.
-
-## 🔗 Related Project
-
-- [2080Ti-LLM-Toolbox](https://github.com/weicj/2080Ti-LLM-Toolbox): companion
-  toolbox for dual-2080-Ti model routes, benchmark summaries, model notes, and
-  operational guidance. This repository focuses on the patched vLLM runtime.
-
-## 🙏 Credits And Upstream Projects
-
-This repository is a hardware-focused fork of
-vLLM, licensed under Apache-2.0. It provides SM75 runtime patches, launch
-profiles, and validation notes. [Upstream vLLM](https://github.com/vllm-project/vllm)
-
-Acceleration components used or integrated by this runtime include:
-
-- [vLLM](https://github.com/vllm-project/vllm): base inference engine and
-  serving stack.
-- [FlashInfer](https://github.com/flashinfer-ai/flashinfer): attention,
-  sampling, and quantized kernel paths used by vLLM.
-- [QwenLM/FlashQLA](https://github.com/QwenLM/FlashQLA): upstream Gated
-  DeltaNet / Qwen hybrid linear-attention implementation.
-- [weicj/FlashQLA-SM70-SM75](https://github.com/weicj/FlashQLA-SM70-SM75):
-  SM70/SM75 adaptation used by the validated Qwen prefill route.
-- TurboQuant, Marlin, CUTLASS, Triton, and related vLLM kernels.
-
-Inkling 2 Mini support backports the upstream model implementation and uses
-the SM75 port by lvb-s. [Upstream implementation](https://github.com/vllm-project/vllm/pull/69028) ·
-[Community SM75 port](https://github.com/lvb-s/vllm-inkling-sm75)
-
-Upstream updates are re-evaluated within the SM75-specific scope of this fork.
+| Date | Version | Change |
+| --- | --- | --- |
+| 2026-12-27 | v0.3.7-post2-lepoulet.1 | First release: the 9 changes above on weicj v0.3.7-post2 |
+| 2026-12-27 | v0.3.7-post3-lepoulet.1 | Rebased on weicj v0.3.7-post3, patches unchanged |
