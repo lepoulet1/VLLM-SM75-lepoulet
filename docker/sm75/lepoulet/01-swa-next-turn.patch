@@ -1,0 +1,172 @@
+diff -ruN a/vllm/v1/core/block_pool.py b/vllm/v1/core/block_pool.py
+--- a/vllm/v1/core/block_pool.py
++++ b/vllm/v1/core/block_pool.py
+@@ -793,6 +793,33 @@
+             if self.metrics_collector:
+                 self.metrics_collector.on_block_accessed(block)
+ 
++    def refresh_cached_blocks(
++        self, block_hashes: Iterable[BlockHash], kv_cache_group_id: int
++    ) -> None:
++        """Mark idle cached blocks as recently used without referencing them.
++
++        Blocks in use or no longer cached are skipped.
++
++        Args:
++            block_hashes: Hashes ordered by eviction priority, first evicted
++                first.
++            kv_cache_group_id: The KV cache group of the blocks.
++
++        """
++        for block_hash in block_hashes:
++            cached = self.get_cached_block(block_hash, [kv_cache_group_id])
++            if cached is None:
++                continue
++            block = cached[0]
++            if (
++                block.is_null
++                or block.ref_cnt != 0
++                or (block.pool is not None and block.pool is not self._weak_self)
++            ):
++                continue
++            self.free_block_queue.remove(block)
++            self.free_block_queue.append(block)
++
+     def is_block_writable(self, block: KVCacheBlock) -> bool:
+         """Return whether a block can be mutated by its sole owner."""
+         return not block.is_null and block.ref_cnt == 1 and block.block_hash is None
+diff -ruN a/vllm/v1/core/kv_cache_coordinator.py b/vllm/v1/core/kv_cache_coordinator.py
+--- a/vllm/v1/core/kv_cache_coordinator.py
++++ b/vllm/v1/core/kv_cache_coordinator.py
+@@ -438,6 +438,12 @@
+         )
+         return all([pool.reset_prefix_cache() for pool in pools])
+ 
++    def retain_for_next_turn(self, request: Request) -> None:
++        """Keep what a follow-up of ``request`` can resume from. Must run
++        before the request's blocks are popped or freed."""
++        for manager in self.single_type_managers:
++            manager.retain_for_next_turn(request, self.retention_interval)
++
+     def free(self, request_id: str) -> None:
+         """Free the blocks for the request.
+ 
+diff -ruN a/vllm/v1/core/kv_cache_manager.py b/vllm/v1/core/kv_cache_manager.py
+--- a/vllm/v1/core/kv_cache_manager.py
++++ b/vllm/v1/core/kv_cache_manager.py
+@@ -664,6 +664,7 @@
+             request: The request to free the blocks.
+ 
+         """
++        self.coordinator.retain_for_next_turn(request)
+         self.coordinator.free(request.request_id)
+ 
+     def remove_skipped_blocks(
+@@ -698,6 +699,7 @@
+             The request's blocks in allocation order.
+ 
+         """
++        self.coordinator.retain_for_next_turn(request)
+         return self.coordinator.pop_blocks_for_free(request.request_id)
+ 
+     def evict_blocks(self, block_ids: set[int]) -> None:
+diff -ruN a/vllm/v1/core/single_type_kv_cache_manager.py b/vllm/v1/core/single_type_kv_cache_manager.py
+--- a/vllm/v1/core/single_type_kv_cache_manager.py
++++ b/vllm/v1/core/single_type_kv_cache_manager.py
+@@ -608,6 +608,13 @@
+         self._partial_hit_reqs.pop(request_id, None)
+         return trim_null_head(req_blocks)
+ 
++    def retain_for_next_turn(
++        self, request: Request, retention_interval: int | None
++    ) -> None:
++        """Hook run before ``request`` releases its blocks. No-op by default:
++        only sparsely retained sliding windows need it."""
++        return
++
+     def free(self, request_id: str) -> None:
+         """Free the blocks for the request.
+ 
+@@ -1165,6 +1172,82 @@
+ 
+         return mask
+ 
++    def _checkpoint_blocks(self, boundary_tokens: int) -> range:
++        """Blocks a prefix hit ending at ``boundary_tokens`` needs."""
++        need = self._contiguous_blocks_for_hit(
++            self.sliding_window, self.block_size, use_eagle=False
++        )
++        alignment = self.cache_hit_alignment_tokens
++        end = boundary_tokens // alignment * alignment // self.block_size
++        return range(max(0, end - need), end)
++
++    def retain_for_next_turn(
++        self, request: Request, retention_interval: int | None
++    ) -> None:
++        """Keep what the next turn of this conversation can resume from.
++
++        Sparse retention only hashes the window ending at the prompt boundary,
++        so the next turn recomputes the whole answer even though full attention
++        kept it, and checkpoints of a prefix in active use age out because the
++        requests crossing them no longer hold their blocks. Before the request
++        releases its blocks:
++
++        1. cache the window ending at the last block already accepted by
++           ``cache_blocks`` (same validity as the full-attention groups);
++        2. move the checkpoints along this prefix to the recently-used end of
++           the free queue, earliest checkpoint evicted last.
++        """
++        if (
++            not self.enable_caching
++            or not self.kv_cache_spec.prefix_cacheable
++            or retention_interval is None
++            # EAGLE/MTP groups prove a hit with an extra lookahead block and
++            # already define their own replay boundaries.
++            or self.use_eagle
++        ):
++            return
++        num_cached = self.num_cached_block.get(request.request_id, 0)
++        blocks = self.req_to_blocks.get(request.request_id, [])
++        num_cached = min(num_cached, len(blocks))
++        if num_cached == 0:
++            return
++        tail = self._checkpoint_blocks(num_cached * self.block_size)
++        if tail and not any(blocks[i].is_null for i in tail):
++            self.block_pool.cache_full_blocks(
++                request=request,
++                blocks=blocks,
++                num_cached_blocks=tail.start,
++                num_full_blocks=tail.stop,
++                block_size=self.block_size,
++                kv_cache_group_id=self.kv_cache_group_id,
++                block_mask=[blocks[i].block_hash is None for i in tail],
++            )
++
++        boundaries = set()
++        if retention_interval > 0:
++            boundaries.update(
++                range(
++                    retention_interval,
++                    num_cached * self.block_size + 1,
++                    retention_interval,
++                )
++            )
++        if request.shared_prefix_boundary:
++            boundaries.add(request.shared_prefix_boundary)
++        if not boundaries:
++            return
++        block_hashes = resolve_block_hashes(
++            request.block_hashes, self.block_pool.hash_block_size, self.block_size
++        )
++        for boundary in sorted(boundaries, reverse=True):
++            checkpoint = self._checkpoint_blocks(boundary)
++            if checkpoint.stop > num_cached:
++                continue
++            self.block_pool.refresh_cached_blocks(
++                [block_hashes[i] for i in reversed(checkpoint)],
++                self.kv_cache_group_id,
++            )
++
+     def get_num_skipped_tokens(self, num_computed_tokens: int) -> int:
+         """Get the number of tokens that will be skipped for attention computation.
+ 
