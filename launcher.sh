@@ -5660,6 +5660,8 @@ build_args() {
       VLLM_ARGS+=(--enable-prefix-caching)
       if [[ "$MODEL_FAMILY" == deepseek_v41 ]]; then
         VLLM_ARGS+=(--no-swa-bounded-replay --prefix-cache-retention-interval "$MAX_BATCHED_TOKENS")
+      elif [[ "$MODEL_FAMILY" == muse_glimmer && -n "${MUSE_PREFIX_RETENTION:-}" ]]; then
+        VLLM_ARGS+=(--prefix-cache-retention-interval "$MUSE_PREFIX_RETENTION")
       fi
       ;;
   esac
