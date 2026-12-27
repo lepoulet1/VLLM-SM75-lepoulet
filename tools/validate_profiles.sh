@@ -56,6 +56,7 @@ errors=0
 expected_profiles=(
   2xT10/muse15-30b/int4/dflash2-int4kv-1x900K-text-image.env
   2xT10/muse15-30b/int4/dflash2-int4kv-2x360K-text-image.env
+  2xT10/muse15-30b/int4/dflash2-fp8kv-2x262K-b1024-text-image.env
   2xT10/muse15-30b/nvfp4/dflash2-fp8kv-1x320K-text-image.env
   2xT10/muse15-30b/nvfp4/dflash2-nvfp4kv-1x600K-text-image.env
   2xT10/muse15-30b/nvfp4/dflash2-nvfp4kv-2x260K-text-image.env
