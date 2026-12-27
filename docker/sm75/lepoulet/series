@@ -1,0 +1,2 @@
+# Applied in order by docker/sm75/Dockerfile.lepoulet on top of the default image.
+# One patch per line. Comment a line out to leave that change out of the build.
