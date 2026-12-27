@@ -17,3 +17,6 @@ RUN set -eux; \
     python3 -m compileall -q "$site/vllm"
 ENV MUSE_PREPARATION_AVANCE=1
 ENV MUSE_ATTN_SEGMENTS=32
+RUN mkdir -p /opt/muse && cp /opt/lepoulet/echange/muse_echange.cu /opt/lepoulet/echange/muse_echange.py /opt/muse/ && \
+    cd /opt/muse && /usr/local/cuda/bin/nvcc -O3 -std=c++17 -arch=sm_75 --shared -Xcompiler -fPIC muse_echange.cu -o libmuseechange.so
+ENV MUSE_ECHANGE=1
