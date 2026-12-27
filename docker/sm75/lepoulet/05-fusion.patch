@@ -1,0 +1,98 @@
+diff -ruN a/humming/include/humming/epilogue/gmem_writer.cuh b/humming/include/humming/epilogue/gmem_writer.cuh
+--- a/humming/include/humming/epilogue/gmem_writer.cuh
++++ b/humming/include/humming/epilogue/gmem_writer.cuh
+@@ -87,6 +87,40 @@
+     } else return ctx.get_wr_row_index()[row];
+   }
+ 
++  // MUSE : ajoute sommes[ligne, g] * correction[colonne, g] a 8 colonnes FP16.
++  static constexpr bool kMuseFusion = !kIsIndexedGemm && !kIsGroupedGemm && std::is_same<ElementC, Float16>::value &&
++      std::is_same<typename Ctx::ElementA, Int8>::value && Ctx::kIsGroupWeightScale;
++  CUDA_INLINE void muse_correction(int4 &val, uint32_t row, uint32_t col) {
++    if constexpr (kMuseFusion) {
++      const half *sommes = reinterpret_cast<const half *>(ctx.params.sorted_ids_ptr);
++      if (sommes == nullptr) return;
++      constexpr uint32_t kGroups = (ProblemShape::K - PadShape::K) / Ctx::kWeightScaleGroupSize;
++      constexpr uint32_t kPas = (ProblemShape::N - PadShape::N) / 8;
++      // correction rangee [G, N] : une lecture de 16 octets donne 8 colonnes d'un groupe.
++      const int4 *correction = reinterpret_cast<const int4 *>(ctx.params.expert_ids_ptr) + col / 8;
++      sommes += row * kGroups;
++      half2 *v = reinterpret_cast<half2 *>(&val);
++      float2 acc[4];
++      PRAGMA_UNROLL
++      for (uint32_t i = 0; i < 4; i++) acc[i] = __half22float2(v[i]);
++      constexpr uint32_t kLot = 8;
++      for (uint32_t g0 = 0; g0 < kGroups; g0 += kLot) {
++        int4 c[kLot];
++        float s[kLot];
++        PRAGMA_UNROLL
++        for (uint32_t g = 0; g < kLot; g++) if (g0 + g < kGroups) { c[g] = __ldg(correction + (g0 + g) * kPas); s[g] = __half2float(sommes[g0 + g]); }
++        PRAGMA_UNROLL
++        for (uint32_t g = 0; g < kLot; g++) if (g0 + g < kGroups) {
++          const half2 *h = reinterpret_cast<const half2 *>(&c[g]);
++          PRAGMA_UNROLL
++          for (uint32_t i = 0; i < 4; i++) { float2 f = __half22float2(h[i]); acc[i].x = fmaf(s[g], f.x, acc[i].x); acc[i].y = fmaf(s[g], f.y, acc[i].y); }
++        }
++      }
++      PRAGMA_UNROLL
++      for (uint32_t i = 0; i < 4; i++) v[i] = __float22half2_rn(acc[i]);
++    }
++  }
++
+   Ctx &ctx;
+   ArithClass &arith;
+   int4 *gmem_ptr_raw;
+@@ -193,6 +227,7 @@
+         int4 val = ctx.smem.reduce[smem_offset];
+         uint32_t gmem_offset = gmem_row * ((ProblemShape::N - PadShape::N) / 8) + gmem_col;
+         if (!kUseStreamK || slice_count == 1 || slice_id == 0) {
++          muse_correction(val, row_offset + gmem_row, col_offset + gmem_col * 8);
+           gmem_ptr[gmem_offset] = val;
+         } else if (kHasNativeAtomicAdd && slice_count > 3) {
+           atomic_reduce_add_f162<scalar_t2>(val, gmem_ptr[gmem_offset]);
+diff -ruN a/vllm/model_executor/layers/quantization/fractional_q4.py b/vllm/model_executor/layers/quantization/fractional_q4.py
+--- a/vllm/model_executor/layers/quantization/fractional_q4.py
++++ b/vllm/model_executor/layers/quantization/fractional_q4.py
+@@ -103,6 +103,11 @@
+         raise RuntimeError("MuseFractionalEmbeddingMethod.apply is not used")
+ 
+ 
++import os as _os
++
++MUSE_FUSION_MAX = int(_os.environ.get("MUSE_FUSION_MAX", "32")) if _os.environ.get("MUSE_FUSION") == "1" else 0
++
++
+ @triton.jit
+ def _quantize_and_sum(
+     inputs,
+@@ -140,7 +145,8 @@
+         # The loader negates the checkpoint offset for Humming's subtraction.
+         # Decompose (q - zp) * scale into (q - 8) * scale and (8 - zp) * scale.
+         correction = (8 - layer.zero_point.float()) * layer.weight_scale.float()
+-        layer.register_buffer("fractional_correction", correction.to(layer.param_dtype))
++        # MUSE : rangee [G, N] pour la fusion
++        layer.register_buffer("fractional_correction", correction.to(layer.param_dtype).T.contiguous())
+         output_size, num_groups = correction.shape
+         # Eight uint4 zero points of 8 packed into a signed int32.
+         packed_zero_point = 0x88888888 - (1 << 32)
+@@ -188,6 +194,7 @@
+             num_warps=4,
+             enable_fp_fusion=False,
+         )
++        fusion = rows <= MUSE_FUSION_MAX
+         result = _hm.humming_forward(
+             self.layer_config,
+             inputs=codes,
+@@ -198,8 +205,11 @@
+             bias=get_live_param(layer, "bias" if bias is not None else "zero_bias"),
+             locks=self.locks,
+             compute_config=self.compute_config,
++            sorted_ids=group_sums if fusion else None,
++            expert_ids=layer.fractional_correction if fusion else None,
+         )
+-        result = torch.addmm(result, group_sums, layer.fractional_correction.T)
++        if not fusion:
++            result = torch.addmm(result, group_sums, layer.fractional_correction)
+         return result.view(*x.shape[:-1], result.size(-1))
+ 
+ 
