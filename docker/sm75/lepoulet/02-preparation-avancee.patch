@@ -1,0 +1,127 @@
+diff -ruN a/vllm/v1/attention/backends/flashinfer.py b/vllm/v1/attention/backends/flashinfer.py
+--- a/vllm/v1/attention/backends/flashinfer.py
++++ b/vllm/v1/attention/backends/flashinfer.py
+@@ -110,6 +110,30 @@
+ 
+ logger = init_logger(__name__)
+ 
++# MUSE : longueurs lues avant DFlash par le model runner, (adresse de seq_lens, valeurs).
++import os as _os
++
++MUSE_AVANCE = int(_os.environ.get("MUSE_PREPARATION_AVANCE", "0"))
++MUSE_LONGUEURS = None
++
++
++def _muse_seq_lens(seq_lens):
++    connues = MUSE_LONGUEURS
++    if (
++        connues is None
++        or connues[0] != seq_lens.data_ptr()
++        or connues[1].shape[0] < seq_lens.shape[0]
++    ):
++        return seq_lens.cpu()
++    valeurs = connues[1][: seq_lens.shape[0]]
++    if MUSE_AVANCE == 2:
++        vraies = seq_lens.cpu()
++        if not torch.equal(vraies, valeurs.to(vraies.dtype)):
++            raise RuntimeError(f"MUSE longueurs fausses : {valeurs} au lieu de {vraies}")
++        logger.info_once("MUSE longueurs verifiees : identiques a la lecture d'origine")
++    logger.info_once("MUSE preparation avancee active")
++    return valeurs.to(seq_lens.dtype)
++
+ trtllm_workspace_buffer = None
+ 
+ 
+@@ -1702,7 +1726,7 @@
+                 seq_lens_cpu = common_attn_metadata.seq_lens_cpu_upper_bound
+             else:
+                 with gpu_sync_allowed():
+-                    seq_lens_cpu = common_attn_metadata.seq_lens.cpu()
++                    seq_lens_cpu = _muse_seq_lens(common_attn_metadata.seq_lens)
+         else:
+             seq_lens_cpu = None
+ 
+diff -ruN a/vllm/v1/worker/gpu/model_runner.py b/vllm/v1/worker/gpu/model_runner.py
+--- a/vllm/v1/worker/gpu/model_runner.py
++++ b/vllm/v1/worker/gpu/model_runner.py
+@@ -241,6 +241,13 @@
+         self.is_encoder_decoder = self.model_config.is_encoder_decoder
+ 
+         self.output_copy_stream = new_d2h_stream(self.device)
++        # MUSE : longueurs exactes lues avant DFlash (voir _muse_lire_longueurs).
++        from vllm.v1.attention.backends import flashinfer as _fi
++        self._muse_fi = _fi
++        self._muse_stream = new_d2h_stream(self.device) if _fi.MUSE_AVANCE else None
++        self._muse_tampons: list[torch.Tensor] = []
++        self._muse_tour = 0
++        self._muse_lecture = None
+         if current_platform.is_confidential_compute():
+             install_conf_compute_copy_patches()
+ 
+@@ -1283,6 +1290,26 @@
+             if outputs is not None:
+                 self.postprocess_sampled(**outputs)
+ 
++    def _muse_lire_longueurs(self) -> None:
++        """Copie num_computed_tokens vers le processeur des que la verification est finie."""
++        # Valeur du passage termine : ne doit servir a rien d'autre (capture des graphes).
++        self._muse_fi.MUSE_LONGUEURS = None
++        if self._muse_stream is None:
++            return
++        source = self.req_states.num_computed_tokens.gpu
++        if not self._muse_tampons:
++            self._muse_tampons = [
++                torch.empty(source.shape, dtype=source.dtype, pin_memory=True)
++                for _ in range(3)
++            ]
++        self._muse_tour = (self._muse_tour + 1) % 3
++        tampon = self._muse_tampons[self._muse_tour]
++        pret = self.main_stream.record_event()
++        self._muse_stream.wait_event(pret)
++        with torch.cuda.stream(self._muse_stream):
++            tampon.copy_(source, non_blocking=True)
++        self._muse_lecture = (tampon, self._muse_stream.record_event())
++
+     def add_requests(self, scheduler_output: SchedulerOutput) -> None:
+         for new_req_data in scheduler_output.scheduled_new_reqs:
+             req_id = new_req_data.req_id
+@@ -1613,6 +1640,30 @@
+         )
+         seq_lens_cpu_upper_bound = torch.from_numpy(seq_lens_cpu_upper_bound_np)
+ 
++        # MUSE : longueurs exactes sans attendre DFlash. Une requete nouvelle, une
++        # nouvelle repartition des brouillons ou un lot decoupe : lecture d'origine.
++        self._muse_fi.MUSE_LONGUEURS = None
++        lecture, self._muse_lecture = self._muse_lecture, None
++        if (
++            lecture is not None
++            and not scheduler_output.scheduled_new_reqs
++            and adaptive_verification is None
++            and self.pcp_manager is None
++            and not self.use_pp
++        ):
++            lecture[1].synchronize()
++            exactes = np.zeros(num_reqs_padded, dtype=np.int32)
++            np.add(
++                lecture[0].numpy()[idx_mapping_np],
++                num_scheduled_tokens_upper_bound,
++                out=exactes[:num_reqs],
++                casting="unsafe",
++            )
++            self._muse_fi.MUSE_LONGUEURS = (
++                seq_lens.data_ptr(),
++                torch.from_numpy(exactes),
++            )
++
+         prompt_lens = None
+         if self.model_config.rswa_window is not None:
+             # prompt_lens is only used in R-SWA case.
+@@ -2365,6 +2416,8 @@
+             num_rejected,
+             input_batch.query_start_loc,
+         )
++        if self.speculator is not None:
++            self._muse_lire_longueurs()
+ 
+         if self.speculator is not None:
+             assert self.sampler is not None
