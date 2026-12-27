@@ -1,0 +1,17 @@
+# lepoulet1 overlay for vLLM 2080 Ti Definitive Edition (github.com/weicj).
+# Builds on the unchanged default image of this repository and applies the
+# patches listed in docker/sm75/lepoulet/series. Each change has a switch
+# (environment variable) that restores the original code path; see README.md.
+#
+#   ./build.sh                       # weicj's default image, unchanged
+#   docker build -f docker/sm75/Dockerfile.lepoulet \
+#     --build-arg BASE_IMAGE=<default image tag> -t <new tag> .
+ARG BASE_IMAGE
+FROM ${BASE_IMAGE}
+COPY docker/sm75/lepoulet/ /opt/lepoulet/
+RUN set -eux; \
+    site=$(python3 -c 'import importlib.metadata as m; print(m.distribution("vllm").locate_file(""))'); \
+    grep -v '^\s*\(#\|$\)' /opt/lepoulet/series | while read -r p; do \
+      patch --directory="$site" --strip=1 --batch --forward --fuzz=0 < "/opt/lepoulet/$p"; \
+    done; \
+    python3 -m compileall -q "$site/vllm"
