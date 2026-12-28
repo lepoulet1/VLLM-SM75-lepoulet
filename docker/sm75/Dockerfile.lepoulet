@@ -15,3 +15,5 @@ RUN set -eux; \
       patch --directory="$site" --strip=1 --batch --forward --fuzz=0 < "/opt/lepoulet/$p"; \
     done; \
     python3 -m compileall -q "$site/vllm"
+# patch 03 : DFlash draft attention in segments (MUSE_ATTN_SEGMENTS=0 to turn off)
+ENV MUSE_ATTN_SEGMENTS=32

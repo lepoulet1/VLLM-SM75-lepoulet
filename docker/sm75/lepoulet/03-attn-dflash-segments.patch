@@ -1,0 +1,50 @@
+Subject: 03 · DFlash: split the non-causal draft attention into segments
+
+3D Triton path for the bidirectional DFlash draft attention (32 segments).
+Switch: MUSE_ATTN_SEGMENTS=0. Decode -1.9 ms per step on 2 x T10 (weicj v0.3.8).
+
+diff -ruN a/vllm/v1/attention/backends/triton_attn.py b/vllm/v1/attention/backends/triton_attn.py
+--- a/vllm/v1/attention/backends/triton_attn.py
++++ b/vllm/v1/attention/backends/triton_attn.py
+@@ -60,7 +60,9 @@
+ 
+ # constants
+ MIN_LAUNCH_GRID_SIZE_2D = 128  # Minimum launch grid size of 2D kernel
+-NUM_PAR_SOFTMAX_SEGMENTS = 16  # Number of parallel tiled softmax segments
++import os as _os
++
++NUM_PAR_SOFTMAX_SEGMENTS = int(_os.environ.get("MUSE_ATTN_SEGMENTS", "0")) or 16
+ 
+ 
+ @dataclass
+diff -ruN a/vllm/v1/attention/ops/triton_unified_attention.py b/vllm/v1/attention/ops/triton_unified_attention.py
+--- a/vllm/v1/attention/ops/triton_unified_attention.py
++++ b/vllm/v1/attention/ops/triton_unified_attention.py
+@@ -37,6 +37,9 @@
+ float8_info = torch.finfo(current_platform.fp8_dtype())
+ # Longest per-request query (e.g. 1 + num_speculative_tokens) run by split-K.
+ MAX_3D_QUERY_LEN = 8
++import os as _os
++
++MUSE_ATTN_SEGMENTS = int(_os.environ.get("MUSE_ATTN_SEGMENTS", "0"))
+ 
+ # RDNA launch tuning: TRITON_ATTN's launch configs for gfx1201 (RDNA4) and gfx1100
+ # (RDNA3).
+@@ -1288,7 +1291,7 @@
+             max_seqlen_q > 1
+             and (
+                 max_seqlen_q > MAX_3D_QUERY_LEN
+-                or not use_causal
++                or (not use_causal and not MUSE_ATTN_SEGMENTS)
+                 or use_per_seq_causal
+                 or use_mm_prefix
+                 or tuned_large_head
+@@ -1297,6 +1300,8 @@
+         or num_seqs * triton.cdiv(max_seqlen_q, BLOCK_Q) > seq_threshold_3D
+         or is_batch_invariant
+     )
++    if use_3d and not use_causal:
++        logger.info_once("MUSE attention DFlash en %d segments", num_par_softmax_segments)
+     if use_3d and softmax_segm_max.shape[0] < q.shape[0]:
+         logger.debug_once("Split-K scratch rows < query tokens; using 2D.")
+         use_3d = False
