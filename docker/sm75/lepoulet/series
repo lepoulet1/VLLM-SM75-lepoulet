@@ -3,6 +3,7 @@
 # 01-swa-next-turn.patch : merged in weicj v0.3.8 (VLLM_SWA_NEXT_TURN_RETENTION / PREFIX_CACHE_NEXT_TURN_RETENTION=1)
 # 02-preparation-avancee.patch : merged in weicj v0.3.8 (VLLM_DFLASH_PREP_SEQ_LENS=1)
 03-attn-dflash-segments.patch
+04-echange.patch
 # 05-fusion.patch : obsolete since weicj v0.3.8 (INT4 runs on the W4A8 kernel, Humming is only the fallback)
 # 06-reglages.patch : obsolete since weicj v0.3.8 (same reason as 05)
 # 07-attn-glimmer.patch : merged in weicj v0.3.8 (MuseTileQ)
